@@ -4750,6 +4750,9 @@ daHorse_c::~daHorse_c() {
 #endif
     m_sound.deleteObject();
     dComIfG_resDelete(&m_phase, l_arcName);
+#if TARGET_PC
+    m_reinLine.clearPresentAdjust();
+#endif
 
     if (dComIfGp_getHorseActor() == this) {
         dComIfGp_setHorseActor(NULL);

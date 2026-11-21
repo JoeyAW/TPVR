@@ -16808,3 +16808,29 @@ Kept: startup/session messages, failure logs, tick-reason-change log, space warp
 `.gitmodules`: extern/aurora -> https://github.com/JoeyAW/aurora-vr.git, branch = aurora-vr
 (was encounter/aurora, which lacks the VR commits); `git submodule sync` run. Pinned
 918a7705 = origin aurora-vr tip. CLAUDE.md note updated.
+
+### Mod ABI restored to upstream + mod-facing VR pose API (for the Crests of Courage VR fork) — built 2026-11-20, NOT yet tested in-game
+
+User request: fork remiafterdark/crests-of-courage (online co-op mod) so it's fully compatible with
+the VR port and shows VR movement to other players. Fork lives at C:\Users\joeyw\crests-of-courage-vr
+(branch `vr`, remote `upstream` = remiafterdark; no GitHub fork created yet, nothing committed).
+- **ABI bug found:** the reins/fishing-line VR change had added `mPresentAdjust`/`mPresentAdjustCtx`
+  (16 bytes) as members of `mDoExt_3DlineMat_c`. Actors EMBED line materials
+  (`daHorse_c::m_reinLine`, `dmg_rod_class::linemat`, many enemies), so every field after them moved
+  versus upstream, and upstream-built mods misread them (CoC reads `daHorse_c::m_procID`/`m_anmIdx`,
+  past the reins, and writes procID back). Fixed: callback stored in a small side table in
+  m_Do_ext.cpp (`setPresentAdjust()`/`runPresentAdjust()` now out-of-line, plus
+  `clearPresentAdjust()`, called from `~daHorse_c` and `dmg_rod_Delete`). Behavior unchanged; reins
+  in the hand need a re-check in-headset. Audit: the diff against upstream adds no other data members
+  and no virtuals to game headers (dmg_rod_class's VR members are appended at the end, harmless).
+  **Rule: never add data members or virtuals to game classes/structs that upstream mods can see; use
+  side tables.**
+- **Pose API:** `extern "C" bool dusk_vr_get_player_pose(DuskVrPlayerPose*)` at the end of
+  vr_main.cpp, struct in `sdk/include/mods/vr_pose.h` (size-versioned, grows only at the end). Head
+  = `g_vrHeadWorldRot` (computeHeadWorldRotation(), the same frame ikAttachHeadToHeadset takes) plus
+  eye = `g_vrAudioEye`, set next to the audio listener in tick(). Hands =
+  `vr_link::getTrackedHandJointMtx()` gated like isFullBodyIkActive() minus the Full Body setting.
+  Head flag only in immersive first person and not paused. Mods resolve it by name, so it isn't
+  linked and regular Dusklight just lacks it. Confirmed exported (dusklight_exports.def).
+- The stock CoC 1.10.1 builds and links against TPVR's import lib unchanged (all symbols exist).
+  Fork details: see the fork's README / src/vr_pose.cpp, and the `coc_vr_fork` memory.

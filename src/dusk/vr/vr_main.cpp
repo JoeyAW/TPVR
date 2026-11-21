@@ -740,6 +740,10 @@ static float g_vrLightYawRad = 0.f;
 
 static bool g_vrAudioValid = false;
 static Mtx g_vrAudioViewMtx;
+// Headset rotation in the frame vr_link::ikAttachHeadToHeadset() takes (see
+// vr_render::computeHeadWorldRotation()), set with the audio listener; read
+// by dusk_vr_get_player_pose() (end of file).
+static Mtx g_vrHeadWorldRot;
 static float g_vrAudioEye[3] = {0.f, 0.f, 0.f};
 static float g_vrAudioCenter[3] = {0.f, 0.f, 0.f};
 static float g_vrListenerPos[3] = {0.f, 0.f, 0.f};
@@ -3693,6 +3697,7 @@ void tick(const dusk::game_clock::FrameTiming& pacing) {
         const float yaw = renderYaw;
         vr_render::eyePoseToViewMtx(g_vrAudioViewMtx, hmdPose, hmdPose.position,
                                     vrCameraEyeAnchor, vr_render::kEyePosScale, yaw);
+        vr_render::computeHeadWorldRotation(hmdPose, yaw, g_vrHeadWorldRot);
         const cXyz fwd = vr_render::computeHeadWorldForward(hmdPose, yaw);
         g_vrAudioEye[0] = vrCameraEyeAnchor.x;
         g_vrAudioEye[1] = vrCameraEyeAnchor.y;
@@ -4519,3 +4524,68 @@ void submitFrame() {
 }
 
 }  // namespace dusk::vr
+
+// ---------------------------------------------------------------------------
+// Mod-facing VR pose (sdk/include/mods/vr_pose.h). Mods resolve this by name
+// at runtime, so it's a plain C symbol and must keep its signature. Used by
+// the Crests of Courage VR fork to show VR players' head and hands to others.
+// ---------------------------------------------------------------------------
+#include "mods/vr_pose.h"
+
+namespace dusk::vr {
+namespace {
+// Whether Link's arms are on the tracked hands right now, i.e. what the VR
+// player sees of their own arms: the same exclusions as
+// vr_link::isFullBodyIkActive(), minus the Full Body setting itself (with it
+// off the body's arms are hidden locally, but the hands still track).
+bool isTrackedHandPoseShareable(daAlink_c* link) {
+    return !link->checkWolf() &&
+           (!link->checkModeFlg(daAlink_c::MODE_SWIMMING) || vr_link::isPhysicalSwimMode(link)) &&
+           !vr_link::isCrawling(link) && link->getClothesChangeWaitTimer() == 0 &&
+           !link->checkSpinnerRide() && !link->checkSpinnerReady() &&
+           !vr_link::isHandTrackingSuspended(link);
+}
+
+void copyMtx34(float (*dst)[4], const Mtx src) {
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 4; ++c) dst[r][c] = src[r][c];
+    }
+}
+}  // namespace
+}  // namespace dusk::vr
+
+extern "C" bool dusk_vr_get_player_pose(DuskVrPlayerPose* out) {
+    using namespace dusk::vr;
+    if (out == nullptr || out->size < 2 * sizeof(uint32_t)) return false;
+    const uint32_t callerSize = out->size;
+    DuskVrPlayerPose pose{};
+    auto* link = static_cast<daAlink_c*>(dComIfGp_getLinkPlayer());
+    if (g_vrAudioValid && isImmersiveVr() && link != nullptr && vr_link::isFirstPerson(link) &&
+        !dComIfGp_isPauseFlag())
+    {
+        pose.flags |= DUSK_VR_POSE_HEAD;
+        copyMtx34(pose.head, g_vrHeadWorldRot);
+        for (int i = 0; i < 3; ++i) pose.head[i][3] = g_vrAudioEye[i];
+        // Drawn body turned to the head yaw: Full Body's head anchor
+        // (refreshFullBodyIkLive(), off on Epona) or Attach Body Rotation.
+        const bool anchored = vr_link::detail::s_bodyAnchorValid && !link->checkReinRide();
+        if (anchored || vr_link::isVrForcingBodyYawToHeadset(link)) {
+            pose.flags |= DUSK_VR_POSE_BODY_YAW;
+            pose.bodyYaw = g_headMoveAngleS;
+        }
+        if (isTrackedHandPoseShareable(link)) {
+            Mtx m;
+            if (vr_link::getTrackedHandJointMtx(true, m)) {
+                copyMtx34(pose.leftHand, m);
+                pose.flags |= DUSK_VR_POSE_LEFT_HAND;
+            }
+            if (vr_link::getTrackedHandJointMtx(false, m)) {
+                copyMtx34(pose.rightHand, m);
+                pose.flags |= DUSK_VR_POSE_RIGHT_HAND;
+            }
+        }
+    }
+    pose.size = callerSize;
+    std::memcpy(out, &pose, std::min<size_t>(callerSize, sizeof(pose)));
+    return pose.flags != 0;
+}

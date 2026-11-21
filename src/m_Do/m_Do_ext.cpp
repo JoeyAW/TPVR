@@ -3095,6 +3095,53 @@ void mDoExt_3DlineMat1_c::update(int param_0, GXColor& param_2, dKy_tevstr_c* pa
 #if TARGET_PC
 namespace {
 
+// Side table for mDoExt_3DlineMat_c::setPresentAdjust() -- see its comment
+// (m_Do_ext.h) for why this isn't stored in the object. Only a couple of
+// line materials ever register (Epona's reins, the fishing line), so a tiny
+// linear table is plenty.
+struct LinePresentAdjust {
+    const mDoExt_3DlineMat_c* line;
+    mDoExt_3DlineMat_c::PresentAdjustFn fn;
+    void* ctx;
+};
+LinePresentAdjust s_linePresentAdjust[8] = {};
+
+}  // namespace
+
+void mDoExt_3DlineMat_c::setPresentAdjust(PresentAdjustFn i_fn, void* i_ctx) {
+    LinePresentAdjust* freeSlot = NULL;
+    for (LinePresentAdjust& slot : s_linePresentAdjust) {
+        if (slot.line == this) {
+            if (i_fn == NULL) {
+                slot = LinePresentAdjust{};
+            } else {
+                slot.fn = i_fn;
+                slot.ctx = i_ctx;
+            }
+            return;
+        }
+        if (slot.line == NULL && freeSlot == NULL) {
+            freeSlot = &slot;
+        }
+    }
+    if (i_fn != NULL && freeSlot != NULL) {
+        *freeSlot = LinePresentAdjust{this, i_fn, i_ctx};
+    }
+}
+
+void mDoExt_3DlineMat_c::runPresentAdjust(cXyz* io_points, int i_count) {
+    for (const LinePresentAdjust& slot : s_linePresentAdjust) {
+        if (slot.line == this) {
+            if (slot.fn != NULL) {
+                slot.fn(slot.ctx, io_points, i_count);
+            }
+            return;
+        }
+    }
+}
+
+namespace {
+
 template <typename Material>
 void refresh_3dline_geometry(Material* material, dusk::interp::line::Points points, u8 kind,
                              f32 width, u16 taper, GXColor& color, dKy_tevstr_c* tevStr) {

@@ -6358,6 +6358,9 @@ static int dmg_rod_Delete(dmg_rod_class* i_this) {
     fopAc_ac_c* actor = &i_this->actor;
     fopAcM_RegisterDeleteID(i_this, "Mg_rod");
     dComIfG_resDelete(&i_this->phase, i_this->arcname);
+#if TARGET_PC
+    i_this->linemat.clearPresentAdjust();
+#endif
 
     if (i_this->HIOInit) {
         hio_set = FALSE;

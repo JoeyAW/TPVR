@@ -565,20 +565,19 @@ public:
     // Lets the owner move the points after refreshGeometryForPresentation()'s
     // per-frame interpolation write, before the geometry is rebuilt. VR uses
     // it to pin Epona's reins to the tracked hand (daHorse_c::vrAdjustReinLine).
+    //
+    // Kept in a side table (m_Do_ext.cpp), NOT as members: fields added here
+    // shift the layout of every actor embedding a line material
+    // (daHorse_c::m_reinLine, dmg_rod_class::linemat, ...) away from upstream
+    // Dusklight's, which breaks out-of-tree mods built against upstream
+    // headers (e.g. Crests of Courage reading daHorse_c::m_procID). Owners
+    // must call clearPresentAdjust() before the object goes away.
     typedef void (*PresentAdjustFn)(void* i_ctx, cXyz* io_points, int i_count);
-    void setPresentAdjust(PresentAdjustFn i_fn, void* i_ctx) {
-        mPresentAdjust = i_fn;
-        mPresentAdjustCtx = i_ctx;
-    }
-    void runPresentAdjust(cXyz* io_points, int i_count) {
-        if (mPresentAdjust != NULL) {
-            mPresentAdjust(mPresentAdjustCtx, io_points, i_count);
-        }
-    }
+    void setPresentAdjust(PresentAdjustFn i_fn, void* i_ctx);
+    void clearPresentAdjust() { setPresentAdjust(NULL, NULL); }
+    void runPresentAdjust(cXyz* io_points, int i_count);
 
 protected:
-    PresentAdjustFn mPresentAdjust = NULL;
-    void* mPresentAdjustCtx = NULL;
     u8 mInterpKind;
     f32 mInterpWidth;
     u16 mInterpTaper;

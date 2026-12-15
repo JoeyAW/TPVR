@@ -14857,6 +14857,12 @@ BOOL daAlink_c::setItemActor() {
             if (actor != NULL) {
                 mActiveBombNum++;
                 setGrabItemActor(actor);
+#if TARGET_PC
+                // VR Physical Grabbing: into the hand whose button pulled it.
+                if (dusk::getSettings().game.vrPhysicalGrab.getValue() && dusk::vr::isVrFirstPerson(this)) {
+                    dusk::vr::notePhysicalGrabPulledBomb(fopAcM_GetID(actor), mSelectItemId);
+                }
+#endif
                 dComIfGp_addSelectItemNum(mSelectItemId, -1);
                 field_0x33e4 = 38.0f;
                 setGrabUpperAnime(mpHIO->mBasic.m.mBasicInterpolation);

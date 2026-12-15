@@ -938,6 +938,15 @@ bool getPhysicalGrabPose(unsigned int actorId, float (*outMtx)[4]) {
     return isImmersiveVr() && vr_link::getPhysicalGrabPose(actorId, outMtx);
 }
 
+void notePhysicalGrabPulledBomb(unsigned int actorId, int selectItemSlot) {
+    if (!isImmersiveVr()) return;
+    // The hand whose controller has that item button. Both are on the right
+    // controller in tick()'s pad mapping (slot 0 = X = right grip, slot 1 =
+    // Y = right trigger); update this if the mapping ever moves one.
+    (void)selectItemSlot;
+    vr_link::notePhysicalGrabPulledBomb(actorId, 1);
+}
+
 bool consumePhysicalGrabRelease(unsigned int* actorId, float* vel, float (*outPose)[4]) {
     cXyz v;
     if (!vr_link::consumePhysicalGrabRelease(actorId, &v, outPose)) return false;

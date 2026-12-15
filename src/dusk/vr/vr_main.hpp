@@ -492,6 +492,9 @@ int consumePhysicalSheathRequest();
 unsigned int consumePhysicalGrabStart();
 // Where the held actor goes (actor frame: rotation + current.pos).
 bool getPhysicalGrabPose(unsigned int actorId, float (*outMtx)[4]);
+// A bomb was just pulled out with item slot `selectItemSlot` (mSelectItemId):
+// it goes into the hand that slot's button is on, as a physical grab.
+void notePhysicalGrabPulledBomb(unsigned int actorId, int selectItemSlot);
 // The last hand let go: actor, velocity (units per tick, zero = drop) and
 // the pose to release it at (3 floats + a 3x4 matrix). Once.
 bool consumePhysicalGrabRelease(unsigned int* actorId, float* vel, float (*outPose)[4]);

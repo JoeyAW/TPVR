@@ -16834,3 +16834,77 @@ the VR port and shows VR movement to other players. Fork lives at C:\Users\joeyw
   linked and regular Dusklight just lacks it. Confirmed exported (dusklight_exports.def).
 - The stock CoC 1.10.1 builds and links against TPVR's import lib unchanged (all symbols exist).
   Fork details: see the fork's README / src/vr_pose.cpp, and the `coc_vr_fork` memory.
+
+**CONFIRMED WORKING IN-HEADSET 2026-11-20** (fake-player test: `--cvar
+mod.dev_joeyaw_coop__mod__vr.debug_fake_players=2`, then Host; the fakes replay your own snapshot,
+VR pose included). Two follow-ups found during the test, both fixed and confirmed:
+- Puppets didn't move at first: the mod draws puppets with `mDoExt_modelUpdateDL()`, which
+  **calls `calc()` again** before drawing, so a calc callback installed only for the first
+  `calc()` was overwritten. The fork's `VrPoseCalcScope` now stays installed until the end of
+  `render_puppet_body()`. Lesson: anything posing a model through `mCalcCallBack` must stay
+  installed through `mDoExt_modelUpdateDL()`.
+- The puppet's body faced Link's real `shape_angle.y`, while the VR player's drawn body faces the
+  headset (Full Body head anchor / Attach Body Rotation). The API grew `int32_t bodyYaw` +
+  `DUSK_VR_POSE_BODY_YAW` (set when `s_bodyAnchorValid && !checkReinRide()` or
+  `isVrForcingBodyYawToHeadset()`, value `g_headMoveAngleS`). The fork sends it as the snapshot's
+  angleY and encodes the head/hands relative to it.
+The temporary `[VRDIAG-*]` logging was removed once this was confirmed.
+
+**2026-11-20 Android:** the Quest APK was rebuilt with the pose export (`nm` shows
+`T dusk_vr_get_player_pose` in libmain.so), and the CoC VR fork now also builds for
+android-aarch64. Its packaged .dusk holds both platforms and goes in `/sdcard/Dusklight/mods/`.
+Not yet run on the Quest; the real Quest-VR + PC-flatscreen network test is the next step. Build
+commands are in the `coc_vr_fork` memory.
+
+### 2026-12-15: first real Quest <-> PC co-op test (CoC VR fork) -- three reports, all fixed, built, NOT yet retested
+
+Installed on the Quest the same day: the TPVR APK (2.2.0-74, same signing key, in-place update)
+and the fork's .dusk in `/sdcard/Dusklight/mods/`. The stock CoC .dusk that was also there was
+moved to `/sdcard/Dusklight/mods-disabled/` (both would have loaded).
+1. **Swap Sword/Shield Hands -> other players didn't see the sword/shield in hand.** The fork's
+   sender decided "in hand" by `sits_on_joint(mSwordModel, mLeftItemJntNo)` (base origin within
+   1 unit of the game's item joint); swapped, the sword is on the RIGHT tracked hand with a
+   mirrored grip, so it failed and the puppet drew it stowed. Fix (fork only): `VrPoseSnapshot`
+   grew `itemFlags` + `itemQuat[2]`/`itemPos[2]` (sword, shield): the model's base relative to
+   the nearest tracked API hand (unscaled), sent when within 30 units. Receiver:
+   `vr_pose_item_mtx()` = puppet hand joint 9/0xE (unscaled, IK'd onto the sent hand) * that
+   grip; `draw_puppet_equipment()` uses it before the old in-hand/on-back logic. Snapshot 38 ->
+   68 bytes, fork version 1.10.1 -> 1.10.2 (wire version changes; old fork clients refuse).
+2. **Lantern hung sideways for others.** The puppet's `puppet_kantera_callback()` hangs joint 1
+   toward the flame point, which was sent relative to the body ROOT while the lantern is relative
+   to the hand; on a VR body (head-anchored, body yaw = headset) those don't line up, so the
+   target sat beside the lantern. Fix: with tracked hands the sender attaches the lantern and its
+   glow to the nearest hand joint (`vr_pose_hands_tracked()`), and VR puppets hang the lantern
+   straight down (TPVR forces the swing to 0 in VR anyway).
+3. **Bombs pulled from the item slot had no physical grab/throw** (TPVR). Ground bombs already go
+   through physical grab (CARRY flag, LIGHT|SIDE). User choices: the bomb goes into the hand whose
+   button pulled it (X = right grip, Y = right trigger, so always the right hand today --
+   `dusk::vr::notePhysicalGrabPulledBomb()` maps the slot), and grip release throws. Game side:
+   `checkBombItem` branch in d_a_alink.cpp calls it after `setGrabItemActor()` (setting on + VR
+   first person). VR side (`updatePhysicalGrabState()`): adopts it once the bomb's model sits at
+   its carried spot (< 40 units; the tick it spawns the model matrix isn't built), within 0.5s:
+   holding[h], confirmed, measured via the new shared `physGrabMeasureAtRest()` (also used by the
+   normal grab). If the grip is already squeezed (X), letting go throws; otherwise it stays in the
+   palm until squeezed and let go. Release path is the existing one (bomb keeps its speed:
+   daNbomb procCarry -> procWait doesn't reset it).
+- **Retest (same day):** two new reports. (a) Lantern flame/glow didn't follow the lantern in the
+  puppet's hand. Fix (receiver): `puppet_kantera_callback()` records the puppet lantern's own flame
+  point (hang joint + 17 units down it, as kandelaarModelCallBack()); for VR puppets the glow
+  attachment is drawn there (and feeds the flame light) instead of at the sent position. Built,
+  NOT retested. (b) With Swap Sword/Shield Hands on, others see TWO hand meshes on the sword (one
+  closed, one open, same grip). ROOT CAUSE (from a `[VRDIAG-HANDS]` receiver log, now removed):
+  the puppet body's own hand meshes (al_handLA_m/al_handRA_m) stayed visible next to the
+  hands-model shapes; `body_hand_shapes_apply()` only ever SHOWED body hands. It now hides the
+  body hand on a side whose shown hand comes from the hands model (as setDrawHand() does).
+  Applies to all puppets. Also: the lantern FIRE is a synced keyed particle placed at the
+  sender's offset from Link's position; for VR puppets `emit_particle()` now puts
+  ID_ZI_J_KANTERA_FIRE/_SWINGFIRE at the puppet lantern's flame point
+  (`puppet_hook_vr_lantern_flame()`). Sword effects already follow (they read the puppet sword's
+  base TR, which the VR draw sets). **CONFIRMED in a real Quest<->PC session 2026-12-15:** the
+  doubled hand is gone and the lantern flame tracks the puppet's lantern. Remember the mod loads at game
+  start: a running Quest session keeps the old .dusk until TPVR is fully closed.
+- **Quest has two Android users** (0 "WiederFam", 10 "Joeysquatch"). `adb install` updates TPVR
+  for both, but adb pushes to /sdcard land in user 0 only, and the game data (ROM path, saves,
+  mods) lives per user. The user plays on user 0; if TPVR asks for the ROM, check
+  `adb shell am get-current-user` first. An old `dev.twilitrealm.dusk` (Sept build) is installed
+  in user 10 only.

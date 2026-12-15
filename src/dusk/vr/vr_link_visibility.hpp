@@ -5486,7 +5486,15 @@ inline cXyz s_physGrabAnchorLocal;
 inline fpc_ProcID s_physGrabReleaseId = fpcM_ERROR_PROCESS_ID_e;
 inline cXyz s_physGrabReleaseVel;         // units per tick
 inline Mtx s_physGrabReleasePose;
+
+// A bomb just pulled out with an item button (notePhysicalGrabPulledBomb()),
+// waiting to be put in that button's hand.
+inline fpc_ProcID s_physGrabPulledId = fpcM_ERROR_PROCESS_ID_e;
+inline int s_physGrabPulledHand = 1;
+inline float s_physGrabPulledSec = 0.0f;
 }  // namespace detail
+
+inline constexpr float kGrabPulledLatchSec = 0.5f;
 
 inline bool isPhysicalGrabMode(daAlink_c* link) {
     return link && dusk::getSettings().game.vrPhysicalGrab.getValue() && isFirstPerson(link) &&
@@ -5752,7 +5760,52 @@ inline cXyz physGrabNormalize(const cXyz& v, const cXyz& fallback) {
     const float len = v.abs();
     return len > 0.0001f ? v * (1.0f / len) : fallback;
 }
+
+// Box centre and size in the actor's own frame, and the model's offset from
+// that frame, measured at rest when a hand takes the actor. At rest the actor
+// is usually only yawed, where every actor's rotation order agrees.
+inline void physGrabMeasureAtRest(fopAc_ac_c* actor, const PhysGrabBox& box) {
+    Mtx frame, frameInv;
+    physGrabActorFrame(actor, frame);
+    MTXInverse(frame, frameInv);
+    MTXMultVec(frameInv, &box.center, &s_physGrabCenterLocal);
+    s_physGrabHalfX = std::clamp(std::min(box.half.x, box.half.z), kGrabMinHalf, kGrabMaxHalf);
+    s_physGrabRadius = std::clamp(std::max({box.half.x, box.half.y, box.half.z}), kGrabMinHalf,
+                                  kGrabMaxHalf * 1.5f);
+    PhysGrabModels models;
+    getPhysicalGrabModels(actor, &models);
+    s_physGrabAnchorJoint = -1;
+    if (models.count > 0) {
+        // Sign pieces all share one matrix, so one offset serves them all.
+        MTXConcat(frameInv, models.models[0]->getBaseTRMtx(), s_physGrabModelOffset);
+        if (models.morf) {
+            J3DModel* m = models.models[models.count - 1];
+            float best = 1e9f;
+            for (u16 j = 0; j < m->getModelData()->getJointNum(); ++j) {
+                const float d = (ikPos(m->getAnmMtx(j)) - box.center).abs();
+                if (d < best) {
+                    best = d;
+                    s_physGrabAnchorJoint = j;
+                }
+            }
+            if (s_physGrabAnchorJoint >= 0) {
+                const cXyz jw = ikPos(m->getAnmMtx(s_physGrabAnchorJoint));
+                MTXMultVec(frameInv, &jw, &s_physGrabAnchorLocal);
+            }
+        }
+    }
+}
 }  // namespace detail
+
+// Game side: a bomb was just pulled out with an item button; `hand` is the
+// controller that button is on (0 left, 1 right). The next update puts it in
+// that hand as a physical grab: let go of the grip to throw it (squeeze first
+// if the grip wasn't held when it appeared).
+inline void notePhysicalGrabPulledBomb(fpc_ProcID id, int hand) {
+    detail::s_physGrabPulledId = id;
+    detail::s_physGrabPulledHand = hand == 0 ? 0 : 1;
+    detail::s_physGrabPulledSec = kGrabPulledLatchSec;
+}
 
 // Once per real frame from tick(), after the tracked hand matrices are built
 // and before anything poses the hands/arms (same spot as the climb update).
@@ -5777,6 +5830,7 @@ inline void updatePhysicalGrabState(const XrPosef& leftGrip, const XrPosef& righ
     if (!isPhysicalGrabMode(link)) {
         // Lost the mode (cutscene, menu, wolf...): leave any carry to the game.
         physGrabClear();
+        s_physGrabPulledId = fpcM_ERROR_PROCESS_ID_e;
         for (int h = 0; h < 2; ++h) {
             s_physGrabTouchId[h] = fpcM_ERROR_PROCESS_ID_e;
             s_physGrabSuppress[h] = false;
@@ -5831,6 +5885,40 @@ inline void updatePhysicalGrabState(const XrPosef& leftGrip, const XrPosef& righ
         }
     }
 
+    // A bomb just pulled out with an item button: the game already carries it
+    // (between the hands); put it in that button's hand as if grabbed. Waits
+    // until the bomb has built its model at its carried spot (the tick it's
+    // created, its model matrix isn't set yet), so the model offset measured
+    // here is sane. If the grip is already squeezed (the X item button is the
+    // right grip), letting go throws it; otherwise it stays in the palm until
+    // the grip is squeezed and let go.
+    if (s_physGrabPulledId != fpcM_ERROR_PROCESS_ID_e) {
+        s_physGrabPulledSec -= dt;
+        fopAc_ac_c* bomb = fopAcM_SearchByID(s_physGrabPulledId);
+        const int h = s_physGrabPulledHand;
+        bool drop = bomb == nullptr || s_physGrabPulledSec <= 0.0f || held != nullptr ||
+                    s_physGrabId != fpcM_ERROR_PROCESS_ID_e || link->getGrabActorID() != s_physGrabPulledId;
+        if (!drop) {
+            PhysGrabModels models;
+            getPhysicalGrabModels(bomb, &models);
+            const bool modelReady =
+                models.count > 0 && (ikPos(models.models[0]->getBaseTRMtx()) - bomb->current.pos).abs() < 40.0f;
+            PhysGrabBox box;
+            if (modelReady && physGrabBox(bomb, hand[h], &box)) {
+                s_physGrabId = s_physGrabPulledId;
+                s_physGrabHolding[h] = true;
+                s_physGrabGripOwned[h] = s_physGrabGripHeld[h];
+                s_physGrabConfirmed = true;  // the game already holds it
+                s_physGrabStartSec = 0.0f;
+                s_physGrabHapticEvent[h] = 2;
+                physGrabMeasureAtRest(bomb, box);
+                held = bomb;
+                drop = true;
+            }
+        }
+        if (drop) s_physGrabPulledId = fpcM_ERROR_PROCESS_ID_e;
+    }
+
     // What each free hand touches.
     const bool canStart = held == nullptr && canStartPhysicalGrab(link);
     for (int h = 0; h < 2; ++h) {
@@ -5875,39 +5963,7 @@ inline void updatePhysicalGrabState(const XrPosef& leftGrip, const XrPosef& righ
         s_physGrabConfirmed = false;
         s_physGrabStartSec = kGrabStartLatchSec;
         s_physGrabHapticEvent[h] = 2;
-
-        // Box centre and size in the actor's own frame, and the model's
-        // offset from that frame, measured at rest. At rest the actor is
-        // usually only yawed, where every actor's rotation order agrees.
-        Mtx frame, frameInv;
-        physGrabActorFrame(actor, frame);
-        MTXInverse(frame, frameInv);
-        MTXMultVec(frameInv, &box.center, &s_physGrabCenterLocal);
-        s_physGrabHalfX = std::clamp(std::min(box.half.x, box.half.z), kGrabMinHalf, kGrabMaxHalf);
-        s_physGrabRadius = std::clamp(std::max({box.half.x, box.half.y, box.half.z}), kGrabMinHalf,
-                                      kGrabMaxHalf * 1.5f);
-        PhysGrabModels models;
-        getPhysicalGrabModels(actor, &models);
-        s_physGrabAnchorJoint = -1;
-        if (models.count > 0) {
-            // Sign pieces all share one matrix, so one offset serves them all.
-            MTXConcat(frameInv, models.models[0]->getBaseTRMtx(), s_physGrabModelOffset);
-            if (models.morf) {
-                J3DModel* m = models.models[models.count - 1];
-                float best = 1e9f;
-                for (u16 j = 0; j < m->getModelData()->getJointNum(); ++j) {
-                    const float d = (ikPos(m->getAnmMtx(j)) - box.center).abs();
-                    if (d < best) {
-                        best = d;
-                        s_physGrabAnchorJoint = j;
-                    }
-                }
-                if (s_physGrabAnchorJoint >= 0) {
-                    const cXyz jw = ikPos(m->getAnmMtx(s_physGrabAnchorJoint));
-                    MTXMultVec(frameInv, &jw, &s_physGrabAnchorLocal);
-                }
-            }
-        }
+        physGrabMeasureAtRest(actor, box);
         held = actor;
     }
 

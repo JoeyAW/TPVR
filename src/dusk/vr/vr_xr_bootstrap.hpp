@@ -135,6 +135,9 @@ struct Bootstrap {
     // XrCompositionLayerSettingsFB onto the projection layer when
     // game.vrSuperResolution is on. Never true on the D3D12/PC branch.
     bool hasLayerSettings = false;
+    // XR_VALVE_frame_controller_interaction (Steam Frame controllers,
+    // SteamVR): enabled only if advertised. See kFrameControllerExtensionName.
+    bool hasFrameController = false;
     PFN_xrEnumerateDisplayRefreshRatesFB xrEnumerateDisplayRefreshRatesFB_ = nullptr;
     PFN_xrRequestDisplayRefreshRateFB xrRequestDisplayRefreshRateFB_ = nullptr;
     PFN_xrPerfSettingsSetPerformanceLevelEXT xrPerfSettingsSetPerformanceLevelEXT_ = nullptr;
@@ -142,6 +145,54 @@ struct Bootstrap {
     PFN_xrSetAndroidApplicationThreadKHR xrSetAndroidApplicationThreadKHR_ = nullptr;
 #endif
 };
+
+#else
+
+// Windows and D3D12 headers MUST come before openxr_platform.h.
+// openxr_platform.h uses ID3D12Device*, LUID, IUnknown etc. without
+// including them itself when XR_USE_GRAPHICS_API_D3D12 is defined.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>  // XrGraphicsRequirementsD3D12KHR, XrGraphicsBindingD3D12KHR
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace vr_xr {
+
+struct Bootstrap {
+    XrInstance instance = XR_NULL_HANDLE;
+    XrSystemId systemId = XR_NULL_SYSTEM_ID;
+    XrGraphicsRequirementsD3D12KHR d3d12Requirements{XR_TYPE_GRAPHICS_REQUIREMENTS_D3D12_KHR};
+
+    // KHR extension functions aren't statically exported by the loader -
+    // they're loaded manually via xrGetInstanceProcAddr below.
+    PFN_xrGetD3D12GraphicsRequirementsKHR xrGetD3D12GraphicsRequirementsKHR_ = nullptr;
+
+    // XR_VALVE_frame_controller_interaction (Steam Frame controllers,
+    // SteamVR): enabled only if advertised. See kFrameControllerExtensionName.
+    bool hasFrameController = false;
+};
+
+#endif  // DUSK_VR_XR_GRAPHICS_VULKAN
+
+inline void checkResult(XrResult result, const char* what) {
+    if (XR_FAILED(result)) {
+        throw std::runtime_error(std::string("OpenXR call failed: ") + what);
+    }
+}
 
 // True if the loader/runtime advertises the named instance extension.
 inline bool instanceExtensionAvailable(const char* name) {
@@ -162,47 +213,16 @@ inline bool instanceExtensionAvailable(const char* name) {
     return false;
 }
 
-#else
-
-// Windows and D3D12 headers MUST come before openxr_platform.h.
-// openxr_platform.h uses ID3D12Device*, LUID, IUnknown etc. without
-// including them itself when XR_USE_GRAPHICS_API_D3D12 is defined.
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <d3d12.h>
-#include <dxgi1_4.h>
-#include <wrl/client.h>
-
-#include <openxr/openxr.h>
-#include <openxr/openxr_platform.h>  // XrGraphicsRequirementsD3D12KHR, XrGraphicsBindingD3D12KHR
-#include <cstring>
-#include <stdexcept>
-#include <string>
-
-namespace vr_xr {
-
-struct Bootstrap {
-    XrInstance instance = XR_NULL_HANDLE;
-    XrSystemId systemId = XR_NULL_SYSTEM_ID;
-    XrGraphicsRequirementsD3D12KHR d3d12Requirements{XR_TYPE_GRAPHICS_REQUIREMENTS_D3D12_KHR};
-
-    // KHR extension functions aren't statically exported by the loader -
-    // they're loaded manually via xrGetInstanceProcAddr below.
-    PFN_xrGetD3D12GraphicsRequirementsKHR xrGetD3D12GraphicsRequirementsKHR_ = nullptr;
-};
-
-#endif  // DUSK_VR_XR_GRAPHICS_VULKAN
-
-inline void checkResult(XrResult result, const char* what) {
-    if (XR_FAILED(result)) {
-        throw std::runtime_error(std::string("OpenXR call failed: ") + what);
-    }
-}
+// Steam Frame controller profile (SteamVR vendor extension, 2026-12-21,
+// from PR #26). Spelled out here because the vendored OpenXR headers
+// predate it. Enabled ONLY when the runtime advertises it, on both
+// branches: requesting an extension the runtime lacks makes
+// xrCreateInstance fail, which would break VR on every non-SteamVR runtime
+// (Meta Link, Virtual Desktop, Quest standalone). When enabled,
+// createHandActionSet() suggests native bindings for kFrameControllerProfile;
+// otherwise SteamVR keeps remapping the Touch bindings onto the Frame.
+inline constexpr const char* kFrameControllerExtensionName = "XR_VALVE_frame_controller_interaction";
+inline constexpr const char* kFrameControllerProfile = "/interaction_profiles/valve/frame_controller_valve";
 
 #if DUSK_VR_XR_GRAPHICS_VULKAN
 
@@ -267,6 +287,10 @@ inline Bootstrap initialize() {
         enabledExtensions.push_back(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
     }
 #endif
+    boot.hasFrameController = instanceExtensionAvailable(kFrameControllerExtensionName);
+    if (boot.hasFrameController) {
+        enabledExtensions.push_back(kFrameControllerExtensionName);
+    }
     boot.hasSpaceWarp = instanceExtensionAvailable(XR_FB_SPACE_WARP_EXTENSION_NAME);
     if (boot.hasSpaceWarp) {
         enabledExtensions.push_back(XR_FB_SPACE_WARP_EXTENSION_NAME);
@@ -379,13 +403,18 @@ inline Bootstrap initialize() {
 inline Bootstrap initialize() {
     Bootstrap boot;
 
-    const char* requiredExtensions[] = {
+    std::vector<const char*> enabledExtensions = {
         XR_KHR_D3D12_ENABLE_EXTENSION_NAME,
     };
+    // Optional, only when advertised -- see kFrameControllerExtensionName.
+    boot.hasFrameController = instanceExtensionAvailable(kFrameControllerExtensionName);
+    if (boot.hasFrameController) {
+        enabledExtensions.push_back(kFrameControllerExtensionName);
+    }
 
     XrInstanceCreateInfo instanceInfo{XR_TYPE_INSTANCE_CREATE_INFO};
-    instanceInfo.enabledExtensionCount = 1;
-    instanceInfo.enabledExtensionNames = requiredExtensions;
+    instanceInfo.enabledExtensionCount = static_cast<uint32_t>(enabledExtensions.size());
+    instanceInfo.enabledExtensionNames = enabledExtensions.data();
     std::strncpy(instanceInfo.applicationInfo.applicationName, "Dusklight VR",
                  XR_MAX_APPLICATION_NAME_SIZE - 1);
     instanceInfo.applicationInfo.applicationVersion = 1;
@@ -869,7 +898,7 @@ struct HandActions {
 // A profile that isn't present on the active runtime just silently fails
 // its own xrSuggestInteractionProfileBindings call -- not fatal, so this
 // doesn't use checkResult() the way the rest of this file does.
-inline HandActions createHandActionSet(XrInstance instance) {
+inline HandActions createHandActionSet(XrInstance instance, bool frameControllerEnabled = false) {
     HandActions actions;
 
     XrActionSetCreateInfo setInfo{XR_TYPE_ACTION_SET_CREATE_INFO};
@@ -1056,6 +1085,47 @@ inline HandActions createHandActionSet(XrInstance instance) {
     };
     suggestForProfile("/interaction_profiles/valve/index_controller", indexBindings,
                       static_cast<uint32_t>(std::size(indexBindings)));
+
+    // Steam Frame (only when XR_VALVE_frame_controller_interaction was
+    // enabled -- the profile path is invalid otherwise). The Frame's left
+    // controller has a real D-pad + View button instead of X/Y/menu, and
+    // the right has A/B/X/Y + Menu. Mapped to the same game inputs Touch
+    // produces: right A/B -> A/B, left D-pad right/up -> D-pad right/up
+    // (what Touch's X/Y do), left View -> Start (Touch's left menu). The
+    // rest (right X/Y, D-pad left/down, bumpers) are left for users to bind
+    // in SteamVR's binding UI. If this suggestion fails (e.g. a path the
+    // runtime rejects), SteamVR falls back to remapping the Touch bindings,
+    // which is today's behavior.
+    if (frameControllerEnabled) {
+        XrPath leftDpadRightPath = XR_NULL_PATH, leftDpadUpPath = XR_NULL_PATH;
+        XrPath leftViewClickPath = XR_NULL_PATH;
+        xrStringToPath(instance, "/user/hand/left/input/dpad_right/click", &leftDpadRightPath);
+        xrStringToPath(instance, "/user/hand/left/input/dpad_up/click", &leftDpadUpPath);
+        xrStringToPath(instance, "/user/hand/left/input/view/click", &leftViewClickPath);
+        XrActionSuggestedBinding frameBindings[] = {
+            {actions.gripPoseAction, leftBindingPath},
+            {actions.gripPoseAction, rightBindingPath},
+            {actions.aimPoseAction, leftAimBindingPath},
+            {actions.aimPoseAction, rightAimBindingPath},
+            {actions.triggerValueAction, leftTriggerPath},
+            {actions.triggerValueAction, rightTriggerPath},
+            {actions.squeezeValueAction, leftSqueezePath},
+            {actions.squeezeValueAction, rightSqueezePath},
+            {actions.thumbstickAction, leftStickPath},
+            {actions.thumbstickAction, rightStickPath},
+            {actions.primaryClickAction, leftDpadRightPath},
+            {actions.primaryClickAction, rightAClickPath},
+            {actions.secondaryClickAction, leftDpadUpPath},
+            {actions.secondaryClickAction, rightBClickPath},
+            {actions.menuClickAction, leftViewClickPath},
+            {actions.stickClickAction, rightStickClickPath},
+            {actions.stickClickAction, leftStickClickPath},
+            {actions.hapticAction, leftHapticPath},
+            {actions.hapticAction, rightHapticPath},
+        };
+        suggestForProfile(kFrameControllerProfile, frameBindings,
+                          static_cast<uint32_t>(std::size(frameBindings)));
+    }
 
     return actions;
 }

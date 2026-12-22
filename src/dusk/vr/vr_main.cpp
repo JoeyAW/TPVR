@@ -33,6 +33,7 @@
 #include "f_pc/f_pc_manager.h"                  // fpcM_DrawIterater, fpcM_Draw
 #include "dusk/game_clock.h"                    // dusk::game_clock::FrameTiming
 #include "dusk/interp/material.h" // replay_models_for_current_view()
+#include "dusk/config.hpp"                      // dusk::config::save() (view-toggle chord)
 #include "dusk/settings.h"                      // dusk::getSettings().game.vrDesktopMirror
 #include "dusk/logging.h"                       // DuskLog
 #include <aurora/lib/window.hpp>                // aurora::window::get_window_size -- one-eye mirror crop
@@ -1296,7 +1297,11 @@ bool startup() {
         // action spaces from it, so both stayed XR_NULL_HANDLE and
         // vr_link::buildHandMtx() rendered hands at tracking-space origin
         // (see the TODO that used to sit above their declaration).
-        vr_xr::HandActions handActions = vr_xr::createHandActionSet(boot.instance);
+        vr_xr::HandActions handActions =
+            vr_xr::createHandActionSet(boot.instance, boot.hasFrameController);
+        duskVrLog(boot.hasFrameController
+                      ? "[dusk::vr::startup] Steam Frame controller profile enabled\n"
+                      : "[dusk::vr::startup] Steam Frame controller profile not offered by runtime\n");
         vr_xr::attachAndCreateHandSpaces(session, handActions, &g_leftGripSpace, &g_rightGripSpace,
                                           &g_leftAimSpace, &g_rightAimSpace);
         g_handActionSet = handActions.actionSet;
@@ -2733,6 +2738,78 @@ void tick(const dusk::game_clock::FrameTiming& pacing) {
     }
     const bool rodYankForceStickDown = !screenMode && s_rodYankStickHoldRemaining > 0.0;
 
+    // VIEW TOGGLE CHORD (2026-12-21, user request): hold left stick click +
+    // right trigger for kViewToggleHoldSec to flip the "Third Person" VR
+    // setting (game.vrThirdPerson) -- the same setting the VR menu toggles,
+    // read live everywhere, and switching mid-game is already exercised by
+    // "Third Person On Epona". Saved immediately so the choice persists.
+    //
+    // Left stick click is also Z (call Midna), so Z is held back for
+    // kZHoldBackSec after each press: if the right trigger is down by then
+    // (pressed first, together, or just after), the press belongs to the
+    // chord and Z is suppressed until the stick click is released. Otherwise
+    // Z goes through as normal -- held for as long as the click is (the game
+    // reads held Z too, e.g. getHoldZ() in d_a_alink.cpp/d_camera.cpp), or
+    // as a short pulse if the click was a quick tap released inside the
+    // hold-back window. Cost: Midna is called ~0.2s later than before.
+    constexpr float kViewToggleTriggerThreshold = 0.1f;  // same as kTriggerDeadzone below
+    constexpr float kViewToggleHoldSec = 1.0f;
+    constexpr float kZHoldBackSec = 0.2f;
+    constexpr float kZTapPulseSec = 0.1f;
+    static bool s_leftClickWasHeld = false;
+    static bool s_leftClickClaimedByChord = false;
+    static float s_leftClickHeldSec = 0.f;
+    static float s_zTapPulseRemaining = 0.f;
+    static float s_viewChordHeldSec = 0.f;
+    static bool s_viewChordFired = false;
+    const float viewToggleDt = static_cast<float>(pacing.dt);
+    const bool viewToggleTriggerDown = rightTrigger > kViewToggleTriggerThreshold;
+    bool zHeld = false;
+    if (leftStickClickHeld) {
+        if (!s_leftClickWasHeld) {
+            s_leftClickHeldSec = 0.f;
+            s_leftClickClaimedByChord = viewToggleTriggerDown;
+        } else {
+            s_leftClickHeldSec += viewToggleDt;
+        }
+        if (!s_leftClickClaimedByChord && viewToggleTriggerDown &&
+            s_leftClickHeldSec < kZHoldBackSec) {
+            s_leftClickClaimedByChord = true;
+        }
+        zHeld = !s_leftClickClaimedByChord && s_leftClickHeldSec >= kZHoldBackSec;
+    } else if (s_leftClickWasHeld && !s_leftClickClaimedByChord &&
+               s_leftClickHeldSec < kZHoldBackSec) {
+        s_zTapPulseRemaining = kZTapPulseSec;  // quick tap: deliver it now
+    }
+    s_leftClickWasHeld = leftStickClickHeld;
+    if (s_zTapPulseRemaining > 0.f) {
+        zHeld = true;
+        s_zTapPulseRemaining -= viewToggleDt;
+    }
+
+    const bool viewChordHeld =
+        leftStickClickHeld && viewToggleTriggerDown && s_leftClickClaimedByChord;
+    if (!viewChordHeld) {
+        s_viewChordHeldSec = 0.f;
+        s_viewChordFired = false;
+    } else if (!s_viewChordFired) {
+        s_viewChordHeldSec += viewToggleDt;
+        if (s_viewChordHeldSec >= kViewToggleHoldSec) {
+            s_viewChordFired = true;  // latched until the chord is released
+            auto* link = static_cast<daAlink_c*>(dComIfGp_getLinkPlayer());
+            const bool canToggle = !screenMode && !menuVisible && link != nullptr &&
+                                   !link->checkEventRun() && !dusk::vr::isRealCutsceneRunning();
+            if (canToggle) {
+                auto& thirdPerson = dusk::getSettings().game.vrThirdPerson;
+                thirdPerson.setValue(!thirdPerson.getValue());
+                dusk::config::save();
+                duskVrLog(thirdPerson.getValue()
+                              ? "[dusk::vr] view toggle chord: third person\n"
+                              : "[dusk::vr] view toggle chord: first person\n");
+            }
+        }
+    }
+
     PADStatus padStatus{};
     padStatus.err = PAD_ERR_NONE;
     if (rightAHeld) padStatus.button |= PAD_BUTTON_A;
@@ -2740,7 +2817,8 @@ void tick(const dusk::game_clock::FrameTiming& pacing) {
     if (leftXHeld) padStatus.button |= PAD_BUTTON_RIGHT;  // D-pad right (was D-pad left, was X)
     if (leftYHeld) padStatus.button |= PAD_BUTTON_UP;     // D-pad up (was Y)
     if (leftMenuHeld || rightStickClickHeld) padStatus.button |= PAD_BUTTON_START;
-    if (leftStickClickHeld) padStatus.button |= PAD_TRIGGER_Z;  // was D-pad right (superseded above, now Z)
+    // Z = left stick click, filtered by the view-toggle chord above.
+    if (zHeld) padStatus.button |= PAD_TRIGGER_Z;  // was D-pad right (superseded above, now Z)
 
     // Deadzones/thresholds matched to typical thumbstick/trigger/squeeze
     // noise floors -- avoids a resting controller reporting a tiny nonzero

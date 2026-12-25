@@ -1419,6 +1419,12 @@ SettingsWindow::SettingsWindow(bool prelaunch) : mPrelaunch(prelaunch) {
                              "style=\"display: block; width: 100%; height: auto;\" />");
                 pane.add_text("Open the Dusklight menu: hold the right trigger and the left Menu "
                               "button (or click the right stick) together for 1 second.");
+                pane.add_text("Steam Frame uses a standard gamepad layout instead: A/B/X/Y and the "
+                              "D-pad as labelled, LT = L (target), RT = R (shield), RB = Z (Midna), "
+                              "LB = previous menu tab, Menu = Start, View = Dusklight menu. "
+                              "Hold left stick click and RT for 1 second to toggle third person. "
+                              "Grips are for gestures only. "
+                              "Every button can be rebound in SteamVR.");
             });
         // Gesture how-to. Longer than the pane, so in VR the right stick
         // scrolls it (dusk::ui::scroll_reading_pane(), fed from vr_main.cpp).

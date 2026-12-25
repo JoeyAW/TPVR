@@ -416,6 +416,10 @@ XrAction g_stickClickAction = XR_NULL_HANDLE;
 XrAction g_hapticAction = XR_NULL_HANDLE;
 XrPath g_leftHandPath = XR_NULL_PATH;
 XrPath g_rightHandPath = XR_NULL_PATH;
+// Standard gamepad controls (Steam Frame) -- see vr_xr_bootstrap.hpp's
+// HandActions::Gamepad and frameProfilePath.
+vr_xr::HandActions::Gamepad g_gamepadActions;
+XrPath g_frameProfilePath = XR_NULL_PATH;
 
 vr_render::HandDrawState g_handDrawState;
 
@@ -943,7 +947,8 @@ void notePhysicalGrabPulledBomb(unsigned int actorId, int selectItemSlot) {
     if (!isImmersiveVr()) return;
     // The hand whose controller has that item button. Both are on the right
     // controller in tick()'s pad mapping (slot 0 = X = right grip, slot 1 =
-    // Y = right trigger); update this if the mapping ever moves one.
+    // Y = right trigger; the X/Y buttons on Steam Frame); update this if the
+    // mapping ever moves one.
     (void)selectItemSlot;
     vr_link::notePhysicalGrabPulledBomb(actorId, 1);
 }
@@ -1319,6 +1324,8 @@ bool startup() {
         g_hapticAction = handActions.hapticAction;
         g_leftHandPath = handActions.leftHandPath;
         g_rightHandPath = handActions.rightHandPath;
+        g_gamepadActions = handActions.gamepad;
+        g_frameProfilePath = handActions.frameProfilePath;
 
 #if DUSK_VR_XR_GRAPHICS_VULKAN
         // Vulkan's Session constructor takes the whole XrGraphicsDevice
@@ -2296,11 +2303,53 @@ void tick(const dusk::game_clock::FrameTiming& pacing) {
     const float leftSqueeze = getFloatAction(g_squeezeValueAction, g_leftHandPath);
     const XrVector2f leftStick = getVec2Action(g_thumbstickAction, g_leftHandPath);
     const XrVector2f rightStick = getVec2Action(g_thumbstickAction, g_rightHandPath);
-    const bool rightAHeld = getBoolAction(g_primaryClickAction, g_rightHandPath);
+
+    // Steam Frame: every button drives its standard gamepad counterpart
+    // instead of the Touch layout above:
+    //   A/B/X/Y, D-pad -> same      LT/RT -> L/R (analog)   RB -> Z
+    //   Menu -> Start               View -> Dusklight menu  LB -> menu tab
+    // Grips only do the physical gestures, and left stick click only the
+    // view-toggle chord. Right stick click stays a second Start in case
+    // SteamVR keeps the Menu button to itself. The gamepad actions are read
+    // on every controller (users can bind them in SteamVR); only the Frame
+    // profile turns the Touch trigger/grip/stick-click buttons off.
+    auto isFrameProfile = [&](XrPath hand) {
+        if (g_frameProfilePath == XR_NULL_PATH) return false;
+        XrInteractionProfileState state{XR_TYPE_INTERACTION_PROFILE_STATE};
+        return XR_SUCCEEDED(xrGetCurrentInteractionProfile(g_session->session(), hand, &state)) &&
+               state.interactionProfile == g_frameProfilePath;
+    };
+    const bool gamepadLayout = isFrameProfile(g_leftHandPath) || isFrameProfile(g_rightHandPath);
+    {
+        static bool s_wasGamepadLayout = false;
+        if (gamepadLayout != s_wasGamepadLayout) {
+            s_wasGamepadLayout = gamepadLayout;
+            duskVrLog(gamepadLayout ? "[dusk::vr] controller layout: gamepad (Steam Frame)\n"
+                                    : "[dusk::vr] controller layout: Touch\n");
+        }
+    }
+    auto padHeld = [&](XrAction action) { return getBoolAction(action, XR_NULL_PATH); };
+    const float padLeftTrigger = getFloatAction(g_gamepadActions.leftTrigger, XR_NULL_PATH);
+    const float padRightTrigger = getFloatAction(g_gamepadActions.rightTrigger, XR_NULL_PATH);
+    const bool padXHeld = padHeld(g_gamepadActions.x);
+    const bool padYHeld = padHeld(g_gamepadActions.y);
+    const bool padStartHeld = padHeld(g_gamepadActions.start);
+    VrMenuGamepadExtras padExtras;
+    padExtras.dpadUp = padHeld(g_gamepadActions.dpadUp);
+    padExtras.dpadDown = padHeld(g_gamepadActions.dpadDown);
+    padExtras.dpadLeft = padHeld(g_gamepadActions.dpadLeft);
+    padExtras.dpadRight = padHeld(g_gamepadActions.dpadRight);
+    padExtras.leftBumper = padHeld(g_gamepadActions.leftBumper);
+    padExtras.rightBumper = padHeld(g_gamepadActions.rightBumper);
+    padExtras.back = padHeld(g_gamepadActions.back);
+
+    const bool rightAHeld =
+        getBoolAction(g_primaryClickAction, g_rightHandPath) || padHeld(g_gamepadActions.a);
     const bool leftXHeld = getBoolAction(g_primaryClickAction, g_leftHandPath);
-    const bool rightBHeld = getBoolAction(g_secondaryClickAction, g_rightHandPath);
+    const bool rightBHeld =
+        getBoolAction(g_secondaryClickAction, g_rightHandPath) || padHeld(g_gamepadActions.b);
     const bool leftYHeld = getBoolAction(g_secondaryClickAction, g_leftHandPath);
-    const bool leftMenuHeld = getBoolAction(g_menuClickAction, g_leftHandPath);
+    const bool leftMenuHeld = getBoolAction(g_menuClickAction, g_leftHandPath) || padStartHeld;
     const bool rightStickClickHeld = getBoolAction(g_stickClickAction, g_rightHandPath);
     const bool leftStickClickHeld = getBoolAction(g_stickClickAction, g_leftHandPath);
 
@@ -2357,7 +2406,7 @@ void tick(const dusk::game_clock::FrameTiming& pacing) {
     const float menuChordTriggerForGate = kMenuChordDisabled ? 0.f : rightTrigger;
     updateVrMenuGamepadState(leftStick.x, leftStick.y, rightAHeld, rightBHeld,
                               menuChordHeldForGate, menuChordTriggerForGate,
-                              pacing.dt);
+                              pacing.dt, padExtras);
     // Tells menuGamepadFrameGuard (top of tick()) a real update ran this
     // frame, so its destructor must NOT also neutralize -- see that
     // guard's own comment for the systemic press/release-spam bug this
@@ -2818,7 +2867,14 @@ void tick(const dusk::game_clock::FrameTiming& pacing) {
     if (leftYHeld) padStatus.button |= PAD_BUTTON_UP;     // D-pad up (was Y)
     if (leftMenuHeld || rightStickClickHeld) padStatus.button |= PAD_BUTTON_START;
     // Z = left stick click, filtered by the view-toggle chord above.
-    if (zHeld) padStatus.button |= PAD_TRIGGER_Z;  // was D-pad right (superseded above, now Z)
+    // On the gamepad layout Z is the right bumper instead.
+    if ((zHeld && !gamepadLayout) || padExtras.rightBumper) padStatus.button |= PAD_TRIGGER_Z;
+    if (padXHeld) padStatus.button |= PAD_BUTTON_X;
+    if (padYHeld) padStatus.button |= PAD_BUTTON_Y;
+    if (padExtras.dpadUp) padStatus.button |= PAD_BUTTON_UP;
+    if (padExtras.dpadDown) padStatus.button |= PAD_BUTTON_DOWN;
+    if (padExtras.dpadLeft) padStatus.button |= PAD_BUTTON_LEFT;
+    if (padExtras.dpadRight) padStatus.button |= PAD_BUTTON_RIGHT;
 
     // Deadzones/thresholds matched to typical thumbstick/trigger/squeeze
     // noise floors -- avoids a resting controller reporting a tiny nonzero
@@ -2835,22 +2891,26 @@ void tick(const dusk::game_clock::FrameTiming& pacing) {
     // later in tick()).
     const bool grabHoldsLeftSqueeze = !screenMode && vr_link::isPhysicalGrabSuppressingGrip(0);
     const bool grabHoldsRightSqueeze = !screenMode && vr_link::isPhysicalGrabSuppressingGrip(1);
-    if (rightSqueeze > kSqueezeThreshold && !squeezeClimbs && !sheathHoldsRightSqueeze &&
+    if (!gamepadLayout && rightSqueeze > kSqueezeThreshold && !squeezeClimbs && !sheathHoldsRightSqueeze &&
         !grabHoldsRightSqueeze) {
         padStatus.button |= PAD_BUTTON_X;  // was Z
     }
-    if (rightTrigger > kTriggerDeadzone) padStatus.button |= PAD_BUTTON_Y;   // was analog R
-    if (leftTrigger > kTriggerDeadzone) {
+    if (!gamepadLayout && rightTrigger > kTriggerDeadzone) padStatus.button |= PAD_BUTTON_Y;   // was analog R
+    const float lValue = std::max(gamepadLayout ? 0.f : leftTrigger, padLeftTrigger);
+    if (lValue > kTriggerDeadzone) {
         padStatus.button |= PAD_TRIGGER_L;
-        padStatus.triggerLeft = static_cast<u8>(std::clamp(leftTrigger, 0.f, 1.f) * 255.f);
+        padStatus.triggerLeft = static_cast<u8>(std::clamp(lValue, 0.f, 1.f) * 255.f);
     }
     // R = raise shield (held, driven by left squeeze) OR a shield-bash
     // thrust pulse (see rightThrustForceRelease/Hold's own comment above for
     // why a plain OR isn't enough by itself -- the force-release phase can
     // override an existing squeeze-hold to guarantee spActionTrigger() sees
     // a real 0->1 edge).
-    bool rWantsHeld = leftSqueeze > kTriggerDeadzone && !squeezeClimbs && !sheathHoldsLeftSqueeze &&
-                      !grabHoldsLeftSqueeze;
+    // On the gamepad layout R is the right trigger, which no gesture claims.
+    const bool leftSqueezeIsR =
+        !gamepadLayout && !squeezeClimbs && !sheathHoldsLeftSqueeze && !grabHoldsLeftSqueeze;
+    const float rValue = std::max(leftSqueezeIsR ? leftSqueeze : 0.f, padRightTrigger);
+    bool rWantsHeld = rValue > kTriggerDeadzone;
     if (rightThrustForceRelease) {
         rWantsHeld = false;
     } else if (rightThrustForceHold) {
@@ -2858,7 +2918,7 @@ void tick(const dusk::game_clock::FrameTiming& pacing) {
     }
     if (rWantsHeld) {
         padStatus.button |= PAD_TRIGGER_R;  // analog R / raise shield -- was unbound
-        const float rAnalog = rightThrustForceHold ? 1.0f : std::clamp(leftSqueeze, 0.f, 1.f);
+        const float rAnalog = rightThrustForceHold ? 1.0f : std::clamp(rValue, 0.f, 1.f);
         padStatus.triggerRight = static_cast<u8>(rAnalog * 255.f);
     }
     if (std::abs(leftStick.x) > kStickDeadzone || std::abs(leftStick.y) > kStickDeadzone) {

@@ -791,7 +791,8 @@ void try_push_vr_menu_hint_modal(Document& host) {
                    "options), hold the <b>right trigger</b> and the <b>left Menu button</b> "
                    "together for 1 second.<br/><br/>"
                    "No Menu button (e.g. Valve Index)? Hold the <b>right trigger</b> and click "
-                   "in the <b>right stick</b> instead.",
+                   "in the <b>right stick</b> instead.<br/><br/>"
+                   "On <b>Steam Frame</b>, press the <b>View</b> button.",
         .actions =
             {
                 ModalAction{

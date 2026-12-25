@@ -557,6 +557,15 @@ inline void computeMenuChordGate(bool menuChordHeld, float triggerChordValue, fl
     }
 }
 
+// Buttons only a full gamepad layout has (Steam Frame), passed to the menu as
+// the same SDL buttons a real gamepad sends: D-pad moves, bumpers change tab,
+// Back opens/closes the Dusklight menu.
+struct VrMenuGamepadExtras {
+    bool dpadUp = false, dpadDown = false, dpadLeft = false, dpadRight = false;
+    bool leftBumper = false, rightBumper = false;
+    bool back = false;
+};
+
 // Writes already-fully-resolved values straight onto the virtual
 // joystick's SDL state and flushes them via SDL_UpdateJoysticks(). Owns NO
 // cross-frame state of its own -- safe to call from both
@@ -571,7 +580,8 @@ inline void computeMenuChordGate(bool menuChordHeld, float triggerChordValue, fl
 // No-ops gracefully if the joystick isn't open yet, same reasoning as
 // updateVrMenuGamepadPlayerIndex() above.
 inline void writeVrMenuGamepadOutput(float leftStickX, float leftStickY, bool rightAHeld,
-                                      bool rightBHeld, bool menuChordHeld, float triggerChordValue) {
+                                      bool rightBHeld, bool menuChordHeld, float triggerChordValue,
+                                      const VrMenuGamepadExtras& extras = {}) {
     if (detail::g_vrMenuGamepadInstanceId == 0) {
         return;
     }
@@ -599,6 +609,13 @@ inline void writeVrMenuGamepadOutput(float leftStickX, float leftStickY, bool ri
     SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_SOUTH, rightAHeld);
     SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_EAST, rightBHeld);
     SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_START, menuChordHeld);
+    SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_DPAD_UP, extras.dpadUp);
+    SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_DPAD_DOWN, extras.dpadDown);
+    SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_DPAD_LEFT, extras.dpadLeft);
+    SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, extras.dpadRight);
+    SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, extras.leftBumper);
+    SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, extras.rightBumper);
+    SDL_SetJoystickVirtualButton(joystick, SDL_GAMEPAD_BUTTON_BACK, extras.back);
 
     // REQUIRED, not optional (found via the round-trip diagnostic's own
     // first-attempt false negative, see this module's own history): every
@@ -626,7 +643,7 @@ inline void writeVrMenuGamepadOutput(float leftStickX, float leftStickY, bool ri
 // every other per-frame timer in this codebase uses.
 inline void updateVrMenuGamepadState(float leftStickX, float leftStickY, bool rightAHeld,
                                       bool rightBHeld, bool menuChordHeld, float triggerChordValue,
-                                      float dtSeconds) {
+                                      float dtSeconds, const VrMenuGamepadExtras& extras = {}) {
     bool gatedMenuChordHeld = false;
     float gatedTriggerChordValue = 0.f;
     computeMenuChordGate(menuChordHeld, triggerChordValue, dtSeconds, gatedMenuChordHeld,
@@ -637,7 +654,7 @@ inline void updateVrMenuGamepadState(float leftStickX, float leftStickY, bool ri
     advanceMenuStickPulse(leftStickX, leftStickY, dtSeconds, pulsedLeftStickX, pulsedLeftStickY);
 
     writeVrMenuGamepadOutput(pulsedLeftStickX, pulsedLeftStickY, rightAHeld, rightBHeld,
-                              gatedMenuChordHeld, gatedTriggerChordValue);
+                              gatedMenuChordHeld, gatedTriggerChordValue, extras);
 }
 
 // Releases/centers every input this module drives.

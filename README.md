@@ -20,6 +20,23 @@ More on why it uses AI generated code below.
 - Physical sword swinging, shield bashing and aiming (aim with the right hand)
 - Quest 2/3 controller bindings; other headsets are untested
 - The ability to play the game in flatscreen for parts you want to skip in VR
+# Steam Frame Controller binds
+
+Steam Frame uses a standard gamepad layout. Every button can be rebound in SteamVR's controller bindings.
+
+| Frame | Game |
+| --- | --- |
+| A / B / X / Y | A / B / X / Y |
+| D-pad | D-pad |
+| Left trigger | L (target) |
+| Right trigger | R (shield) |
+| Right bumper | Z (Midna) |
+| Left bumper | Previous tab in the Dusklight menu |
+| Menu, right stick click | Start |
+| View | Dusklight menu |
+| Grips | Physical gestures (grab, climb, sheathe) |
+| Left stick click + right trigger (hold 1 second) | Toggle third person |
+
 # Quest 2/3 Controller binds
 <div align="center">
 <img src="Graphic design/TPVR controls.png" alt="Logo" width="1920">

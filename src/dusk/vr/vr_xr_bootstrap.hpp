@@ -41,6 +41,9 @@
 
 #pragma once
 
+#include "dusk/vr/vr_debug_log.hpp"  // duskVrLog
+#include <cstdio>
+
 // DUSK_VR_PLATFORM_ANDROID: Android/Quest-only pieces (JNI loader init,
 // XR_KHR_android_create_instance, thread hints, AHardwareBuffer).
 // DUSK_VR_XR_GRAPHICS_VULKAN: the Vulkan XR path, shared by Android and
@@ -885,6 +888,22 @@ struct HandActions {
     // motor state (JUTGamePad::CRumble::mStatus) in vr_main.cpp's tick().
     XrAction hapticAction = XR_NULL_HANDLE;         // VIBRATION_OUTPUT, both hands
 
+    // Standard gamepad controls, one action each, for controllers that have a
+    // full set of buttons (Steam Frame). They have no subaction paths, so
+    // SteamVR's binding UI can put any of them on any button of either hand.
+    // Only the Frame profile binds them by default.
+    struct Gamepad {
+        XrAction a = XR_NULL_HANDLE, b = XR_NULL_HANDLE, x = XR_NULL_HANDLE, y = XR_NULL_HANDLE;
+        XrAction dpadUp = XR_NULL_HANDLE, dpadDown = XR_NULL_HANDLE;
+        XrAction dpadLeft = XR_NULL_HANDLE, dpadRight = XR_NULL_HANDLE;
+        XrAction leftBumper = XR_NULL_HANDLE, rightBumper = XR_NULL_HANDLE;
+        XrAction start = XR_NULL_HANDLE, back = XR_NULL_HANDLE;
+        XrAction leftTrigger = XR_NULL_HANDLE, rightTrigger = XR_NULL_HANDLE;  // FLOAT
+    } gamepad;
+    // Set when the runtime accepted the Steam Frame bindings; tick() compares
+    // the active interaction profile against it.
+    XrPath frameProfilePath = XR_NULL_PATH;
+
     XrPath leftHandPath = XR_NULL_PATH;
     XrPath rightHandPath = XR_NULL_PATH;
 };
@@ -957,6 +976,35 @@ inline HandActions createHandActionSet(XrInstance instance, bool frameController
     createAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "menu_click", "Menu", &actions.menuClickAction);
     createAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "stick_click", "Stick Click", &actions.stickClickAction);
     createAction(XR_ACTION_TYPE_VIBRATION_OUTPUT, "haptic", "Rumble", &actions.hapticAction);
+
+    // Hand-agnostic gamepad actions -- see HandActions::Gamepad.
+    auto createGamepadAction = [&](XrActionType type, const char* name, const char* localizedName,
+                                    XrAction* out) {
+        XrActionCreateInfo info{XR_TYPE_ACTION_CREATE_INFO};
+        info.actionType = type;
+        std::strncpy(info.actionName, name, XR_MAX_ACTION_NAME_SIZE - 1);
+        std::strncpy(info.localizedActionName, localizedName, XR_MAX_LOCALIZED_ACTION_NAME_SIZE - 1);
+        checkResult(xrCreateAction(actions.actionSet, &info, out), name);
+    };
+    auto& pad = actions.gamepad;
+    createGamepadAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "pad_a", "Gamepad A", &pad.a);
+    createGamepadAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "pad_b", "Gamepad B", &pad.b);
+    createGamepadAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "pad_x", "Gamepad X (Item)", &pad.x);
+    createGamepadAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "pad_y", "Gamepad Y (Item)", &pad.y);
+    createGamepadAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "pad_dpad_up", "Gamepad D-Pad Up", &pad.dpadUp);
+    createGamepadAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "pad_dpad_down", "Gamepad D-Pad Down", &pad.dpadDown);
+    createGamepadAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "pad_dpad_left", "Gamepad D-Pad Left", &pad.dpadLeft);
+    createGamepadAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "pad_dpad_right", "Gamepad D-Pad Right", &pad.dpadRight);
+    createGamepadAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "pad_left_bumper", "Gamepad LB (Previous Menu Tab)",
+                        &pad.leftBumper);
+    createGamepadAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "pad_right_bumper", "Gamepad RB (Z, Midna)",
+                        &pad.rightBumper);
+    createGamepadAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "pad_start", "Gamepad Start", &pad.start);
+    createGamepadAction(XR_ACTION_TYPE_BOOLEAN_INPUT, "pad_back", "Gamepad Back (Dusklight Menu)", &pad.back);
+    createGamepadAction(XR_ACTION_TYPE_FLOAT_INPUT, "pad_left_trigger", "Gamepad LT (L, Target)",
+                        &pad.leftTrigger);
+    createGamepadAction(XR_ACTION_TYPE_FLOAT_INPUT, "pad_right_trigger", "Gamepad RT (R, Shield)",
+                        &pad.rightTrigger);
 
     XrPath leftBindingPath = XR_NULL_PATH;
     XrPath rightBindingPath = XR_NULL_PATH;
@@ -1087,44 +1135,68 @@ inline HandActions createHandActionSet(XrInstance instance, bool frameController
                       static_cast<uint32_t>(std::size(indexBindings)));
 
     // Steam Frame (only when XR_VALVE_frame_controller_interaction was
-    // enabled -- the profile path is invalid otherwise). The Frame's left
-    // controller has a real D-pad + View button instead of X/Y/menu, and
-    // the right has A/B/X/Y + Menu. Mapped to the same game inputs Touch
-    // produces: right A/B -> A/B, left D-pad right/up -> D-pad right/up
-    // (what Touch's X/Y do), left View -> Start (Touch's left menu). The
-    // rest (right X/Y, D-pad left/down, bumpers) are left for users to bind
-    // in SteamVR's binding UI. If this suggestion fails (e.g. a path the
-    // runtime rejects), SteamVR falls back to remapping the Touch bindings,
-    // which is today's behavior.
+    // enabled -- the profile path is invalid otherwise). The Frame has every
+    // button of a standard gamepad, so each one drives its gamepad
+    // counterpart (HandActions::Gamepad), and the grips are left to the
+    // physical gestures (grab, climb, sheathe). trigger_value is bound next
+    // to the gamepad triggers because the menu and view-toggle chords read it.
+    //
+    // One path the runtime doesn't know rejects the whole suggestion, and
+    // Valve renamed the bumper from "bumper" to "shoulder" (its Unity package
+    // follows the rename), so try the new name, then the old one, then no
+    // bumpers. If all fail, SteamVR keeps remapping the Touch bindings.
     if (frameControllerEnabled) {
-        XrPath leftDpadRightPath = XR_NULL_PATH, leftDpadUpPath = XR_NULL_PATH;
-        XrPath leftViewClickPath = XR_NULL_PATH;
-        xrStringToPath(instance, "/user/hand/left/input/dpad_right/click", &leftDpadRightPath);
-        xrStringToPath(instance, "/user/hand/left/input/dpad_up/click", &leftDpadUpPath);
-        xrStringToPath(instance, "/user/hand/left/input/view/click", &leftViewClickPath);
-        XrActionSuggestedBinding frameBindings[] = {
-            {actions.gripPoseAction, leftBindingPath},
-            {actions.gripPoseAction, rightBindingPath},
-            {actions.aimPoseAction, leftAimBindingPath},
-            {actions.aimPoseAction, rightAimBindingPath},
-            {actions.triggerValueAction, leftTriggerPath},
-            {actions.triggerValueAction, rightTriggerPath},
-            {actions.squeezeValueAction, leftSqueezePath},
-            {actions.squeezeValueAction, rightSqueezePath},
-            {actions.thumbstickAction, leftStickPath},
-            {actions.thumbstickAction, rightStickPath},
-            {actions.primaryClickAction, leftDpadRightPath},
-            {actions.primaryClickAction, rightAClickPath},
-            {actions.secondaryClickAction, leftDpadUpPath},
-            {actions.secondaryClickAction, rightBClickPath},
-            {actions.menuClickAction, leftViewClickPath},
-            {actions.stickClickAction, rightStickClickPath},
-            {actions.stickClickAction, leftStickClickPath},
-            {actions.hapticAction, leftHapticPath},
-            {actions.hapticAction, rightHapticPath},
-        };
-        suggestForProfile(kFrameControllerProfile, frameBindings,
-                          static_cast<uint32_t>(std::size(frameBindings)));
+        for (const char* bumperName : {"shoulder", "bumper", ""}) {
+            std::vector<XrActionSuggestedBinding> frameBindings;
+            bool pathsValid = true;
+            auto bind = [&](XrAction action, const std::string& path) {
+                XrPath xrPath = XR_NULL_PATH;
+                if (XR_FAILED(xrStringToPath(instance, path.c_str(), &xrPath))) {
+                    pathsValid = false;
+                    return;
+                }
+                frameBindings.push_back({action, xrPath});
+            };
+            const std::string left = "/user/hand/left", right = "/user/hand/right";
+            for (const std::string& hand : {left, right}) {
+                bind(actions.gripPoseAction, hand + "/input/grip/pose");
+                bind(actions.aimPoseAction, hand + "/input/aim/pose");
+                bind(actions.triggerValueAction, hand + "/input/trigger/value");
+                bind(actions.squeezeValueAction, hand + "/input/squeeze/value");
+                bind(actions.thumbstickAction, hand + "/input/thumbstick");
+                bind(actions.stickClickAction, hand + "/input/thumbstick/click");
+                bind(actions.hapticAction, hand + "/output/haptic");
+            }
+            bind(pad.a, right + "/input/a/click");
+            bind(pad.b, right + "/input/b/click");
+            bind(pad.x, right + "/input/x/click");
+            bind(pad.y, right + "/input/y/click");
+            bind(pad.start, right + "/input/menu/click");
+            bind(pad.rightTrigger, right + "/input/trigger/value");
+            bind(pad.dpadUp, left + "/input/dpad_up/click");
+            bind(pad.dpadDown, left + "/input/dpad_down/click");
+            bind(pad.dpadLeft, left + "/input/dpad_left/click");
+            bind(pad.dpadRight, left + "/input/dpad_right/click");
+            bind(pad.back, left + "/input/view/click");
+            bind(pad.leftTrigger, left + "/input/trigger/value");
+            if (bumperName[0] != '\0') {
+                bind(pad.leftBumper, left + "/input/" + bumperName + "/click");
+                bind(pad.rightBumper, right + "/input/" + bumperName + "/click");
+            }
+            const XrResult result =
+                pathsValid ? suggestForProfile(kFrameControllerProfile, frameBindings.data(),
+                                               static_cast<uint32_t>(frameBindings.size())) :
+                             XR_ERROR_PATH_INVALID;
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                          "[dusk::vr::startup] Steam Frame bindings (bumper path \"%s\"): XrResult=%d\n",
+                          bumperName, static_cast<int>(result));
+            dusk::vr::duskVrLog(msg);
+            if (XR_SUCCEEDED(result)) {
+                xrStringToPath(instance, kFrameControllerProfile, &actions.frameProfilePath);
+                break;
+            }
+        }
     }
 
     return actions;
